@@ -1850,7 +1850,7 @@ function PuckUI:CreateWindow(settings)
         if not config.Controls[key] then table.insert(config.ControlOrder,key) end
         config.Controls[key]=control;config.ControlDefs[key]=data
         if control.Get then local ok,v=pcall(control.Get,control);if ok then config.ControlDefaults[key]=v end end
-        config.LastRegisteredAt=os.clock();config.Ready=false;config.Finalized=false
+        config.LastRegisteredAt=os.clock();config.Ready=false
         local loaded=resolveValue(key)
         if loaded~=nil and control.Set then
             local epoch=config.ApplyEpoch
