@@ -38,7 +38,7 @@ local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
 local PuckUI = {
-    Version = "3.8.2-config-dev",
+    Version = "3.8.3-config-dev",
     Flags = {},
     Window = nil,
 }
@@ -1538,7 +1538,7 @@ function PuckUI:CreateWindow(settings)
         LoadedValues = {},
         ControlDefs={}, ControlDefaults={}, ControlOrder={}, PendingRestores=0,
         LastRegisteredAt=os.clock(), ApplyEpoch=0, ApplyErrors=0, Closing=false,
-        Revision=0, MetaRevision=0, AutoSaveBlocked=false,
+        Revision=0, MetaRevision=0, AutoSaveBlocked=false, ExplicitFinalize=configSettings.ExplicitFinalize==true, Finalized=false,
         Applying = false,
         Ready = false,
         LastFingerprint = nil,
@@ -1850,7 +1850,7 @@ function PuckUI:CreateWindow(settings)
         if not config.Controls[key] then table.insert(config.ControlOrder,key) end
         config.Controls[key]=control;config.ControlDefs[key]=data
         if control.Get then local ok,v=pcall(control.Get,control);if ok then config.ControlDefaults[key]=v end end
-        config.LastRegisteredAt=os.clock();config.Ready=false
+        config.LastRegisteredAt=os.clock();config.Ready=false;config.Finalized=false
         local loaded=resolveValue(key)
         if loaded~=nil and control.Set then
             local epoch=config.ApplyEpoch
@@ -4089,18 +4089,46 @@ function PuckUI:CreateWindow(settings)
 
     window:ApplyResponsiveLayout()
 
+    -- Explicit completion is opt-in for migrated scripts. Old callers keep
+    -- the existing quiet-period fallback, so their startup remains compatible.
+    function window:IsConfigReady()
+        if not config.Enabled then return true end
+        return config.Ready and not config.Applying and config.PendingRestores==0 and not config.Closing
+    end
+    function window:FinalizeConfig(timeout)
+        if not config.Enabled then return true end
+        if config.Closing then return false end
+        config.Finalized=true
+        local deadline=os.clock()+math.clamp(tonumber(timeout) or 5,0,15)
+        while config.PendingRestores>0 or config.Applying do
+            if config.Closing or os.clock()>=deadline then return false end
+            task.wait(0.03)
+        end
+        return not config.Closing
+    end
+    function window:WaitForConfigReady(timeout)
+        if not config.Enabled then return true end
+        local deadline=os.clock()+math.clamp(tonumber(timeout) or 5,0,15)
+        while not self:IsConfigReady() do
+            if config.Closing or os.clock()>=deadline then return false end
+            task.wait(0.03)
+        end
+        return true
+    end
+
     -- Do not save while registered controls or their restoration callbacks are incomplete.
     task.spawn(function()
         task.wait(1)
         if not config.Enabled then return end
         while not config.Closing and window.ScreenGui and window.ScreenGui.Parent do
             if not config.Ready and not config.Applying and config.PendingRestores==0
-                and os.clock()-config.LastRegisteredAt>=0.5 then
+                and (config.Finalized or (not config.ExplicitFinalize and os.clock()-config.LastRegisteredAt>=0.5)) then
                 config.Ready=true
                 config.LastFingerprint=window:_ConfigFingerprint()
                 if config.AutoSave and not config.AutoSaveBlocked and not config.ProfileExisted
                     and not readProfile(config.Selected) and not anyCopy(configFilePath(config.Selected)) then
-                    if window:_WriteConfig(config.Selected,false) then config.ProfileExisted=true end
+                    if window:_WriteConfig(config.Selected,false) then config.ProfileExisted=true
+                    else config.LastFingerprint=nil end
                 end
                 if config.AutoSaveBlocked then setConfigStatus("Saved profile protected • load or save explicitly") end
             end
