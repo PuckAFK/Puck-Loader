@@ -21,7 +21,7 @@ end
 function R.name(v, fallback)
     if type(v) ~= 'string' then return fallback or 'default' end
     local n = v:gsub('[^%w%-%._ ]','_'):gsub('^%s+',''):gsub('%s+$',''):gsub('%s+','_'):gsub('_+','_'):sub(1,80)
-    if n == '' or n == '.' or n == '..' or n:lower() == '_meta' then return fallback or 'default' end
+    if n == '' or n == '.' or n == '..' or n:lower() == '_meta' or n:lower() == '_ui_layout' then return fallback or 'default' end
     return n
 end
 function R.profile(data, id, aliases)
@@ -119,13 +119,15 @@ end
 function R.read(read,decode,paths,validate)
     local best,source,raw,bestRank
     local damaged={}
-    for i,path in ipairs(paths) do
+    for _,path in ipairs(paths) do
         local ok,body=pcall(read,path)
         if ok and type(body)=='string' then
             local parsedOk,data=pcall(decode,body)
-            local valid=parsedOk and validate(data) or nil
-            if valid then
-                local rank=i<=2 and 1 or 0
+            local validOK,valid=false,nil
+            if parsedOk then validOK,valid=pcall(validate,data) end
+            if validOK and type(valid)=='table' then
+                if not finite(valid.Revision) or valid.Revision<0 then valid.Revision=0 end
+                local rank=path:sub(-4)=='.bak' and 0 or 1
                 if not best or rank>bestRank or (rank==bestRank and valid.Revision>best.Revision) then
                     best,source,raw,bestRank=valid,path,body,rank
                 end
@@ -138,7 +140,9 @@ end
 -- All writes are read back; a failed backup prevents the destructive write.
 function R.write(read,write,path,body,decode,validate,exists,preserveOriginal)
     local decoded,newData=pcall(decode,body)
-    if not decoded or not validate(newData) then return false,'Invalid new payload' end
+    local newOK,newValid=false,nil
+    if decoded then newOK,newValid=pcall(validate,newData) end
+    if not newOK or type(newValid)~='table' then return false,'Invalid new payload' end
     local function verified(target,text)
         local ok,result=pcall(write,target,text)
         if not ok or result==false then return false end
@@ -153,7 +157,9 @@ function R.write(read,write,path,body,decode,validate,exists,preserveOriginal)
         end
     elseif old~=body then
         local parsed,data=pcall(decode,old)
-        local good=parsed and validate(data)
+        local checked,good=false,nil
+        if parsed then checked,good=pcall(validate,data) end
+        if not checked or type(good)~='table' then good=nil end
         local backup=path..(good and '.bak' or '.legacy')
         local found,prior=pcall(read,backup)
         if not good and found and type(prior)=='string' and prior~=old then
@@ -168,8 +174,9 @@ function R.write(read,write,path,body,decode,validate,exists,preserveOriginal)
         local keepBackup=false
         if good and found and type(prior)=='string' then
             local priorOK,priorData=pcall(decode,prior)
-            local previous=priorOK and validate(priorData)
-            keepBackup=previous and previous.Revision>good.Revision
+            local validated,previous=false,nil
+            if priorOK then validated,previous=pcall(validate,priorData) end
+            keepBackup=validated and type(previous)=='table' and (tonumber(previous.Revision) or 0)>(tonumber(good.Revision) or 0)
         end
         if not keepBackup and prior~=old and not verified(backup,old) then return false,'Could not preserve original' end
     end
