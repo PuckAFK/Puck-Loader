@@ -1531,7 +1531,7 @@ function PuckUI:CreateWindow(settings)
         Id = configId,
         Folder = "",
         MetaPath = "",
-        Selected = sanitizeFileComponent(configSettings.DefaultProfile or "default", "default"),
+        Selected = ConfigRecovery.name(configSettings.DefaultProfile or "default", "default"),
         AutoSave = SharedConfigState.AutoSaveDefault == true,
         AutoLoad = SharedConfigState.AutoLoadDefault == true,
         Controls = {},
@@ -1552,6 +1552,7 @@ function PuckUI:CreateWindow(settings)
     config.Persistent = config.Enabled
         and FileAPI.Write ~= nil and FileAPI.Read ~= nil
     config.Available = config.Persistent
+    config.CanRead = config.Enabled and rawRead ~= nil
     local bucketKey = config.Root .. "/" .. config.Id
     MemoryConfigStore[bucketKey] = MemoryConfigStore[bucketKey]
         or {Profiles = {}, Meta = nil}
@@ -1589,7 +1590,7 @@ function PuckUI:CreateWindow(settings)
         return ConfigRecovery.profile(data,config.Id,configSettings.LegacyConfigIds)
     end
     local function readDisk(path,validator)
-        if config.Persistent then return ConfigRecovery.read(rawRead,jsonDecode,paths(path),validator) end
+        if config.CanRead then return ConfigRecovery.read(rawRead,jsonDecode,paths(path),validator) end
     end
     local function writeDisk(path,encoded,validator)
         ensureFolderPath(config.Folder)
@@ -1602,7 +1603,7 @@ function PuckUI:CreateWindow(settings)
         return false,reason
     end
     local function anyCopy(path)
-        if not config.Persistent then return false end
+        if not config.CanRead then return false end
         for _,target in ipairs(paths(path)) do
             local ok,body=pcall(rawRead,target)
             if ok and type(body)=="string" then return true end
@@ -1780,6 +1781,9 @@ function PuckUI:CreateWindow(settings)
         if not name then return false end
         local path=configFilePath(name)
         if not config.MemoryProfiles[name] and not anyCopy(path) then setConfigStatus("Not found • "..name);return false end
+        if config.CanRead and anyCopy(path) and not config.Persistent then
+            setConfigStatus("Delete unavailable • read-only storage");return false
+        end
         if config.Persistent then
             for _,target in ipairs({path..".bak",path}) do
                 if FileAPI.IsFile(target) then
