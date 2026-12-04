@@ -38,7 +38,7 @@ local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
 local PuckUI = {
-    Version = "3.8.1",
+    Version = "3.8.2-config-dev",
     Flags = {},
     Window = nil,
 }
@@ -163,6 +163,7 @@ end
 -- Recover configuration support when some executor filesystem primitives are missing.
 -- Old nested paths stay primary; flat root-level files are the fallback.
 local rawRead, rawWrite, rawDelete = FileAPI.Read, FileAPI.Write, FileAPI.DeleteFile
+local rawIsFile = FileAPI.IsFile
 local function flatConfigPath(path)
     return "PuckAFK_Config_" .. tostring(path):gsub("[^%w%._%-]", "_")
 end
@@ -247,6 +248,188 @@ local function jsonEncode(value)
 
     return ok and text or nil
 end
+
+local ConfigRecovery=(function()
+-- PuckUI configuration recovery core. Pure Lua; no game or executor dependencies.
+local R = {}
+local function finite(v)
+    return type(v) == 'number' and v == v and v ~= math.huge and v ~= -math.huge
+end
+local function scalar(v)
+    return type(v) == 'boolean' or type(v) == 'string' or finite(v)
+end
+function R.copy(values)
+    local out = {}
+    if type(values) == 'table' then
+        for k,v in pairs(values) do
+            if type(k) == 'string' then
+                if type(v)=='table' and #v==1 and scalar(v[1]) then v=v[1] end
+                if scalar(v) then out[k] = v end
+            end
+        end
+    end
+    return out
+end
+function R.name(v, fallback)
+    if type(v) ~= 'string' then return fallback or 'default' end
+    local n = v:gsub('[^%w%-%._ ]','_'):gsub('^%s+',''):gsub('%s+$',''):gsub('%s+','_'):gsub('_+','_'):sub(1,80)
+    if n == '' or n == '.' or n == '..' or n:lower() == '_meta' then return fallback or 'default' end
+    return n
+end
+function R.profile(data, id, aliases)
+    if type(data) ~= 'table' or type(data.Values) ~= 'table' then return nil end
+    if data.Version ~= nil and data.Version ~= 1 and data.Version ~= 2 then return nil end
+    if data.ConfigId ~= nil and data.ConfigId ~= id then
+        if not (type(aliases) == 'table' and aliases[data.ConfigId] == true) then return nil end
+    end
+    local out = {Version=2,ConfigId=id,Values=R.copy(data.Values),Revision=0}
+    if finite(data.Revision) and data.Revision >= 0 and data.Revision <= 9007199254740990 then out.Revision=math.floor(data.Revision) end
+    if type(data.Profile)=='string' then out.Profile=data.Profile end
+    return out
+end
+function R.meta(data)
+    if type(data) ~= 'table' then return nil end
+    if data.Version ~= nil and data.Version ~= 1 and data.Version ~= 2 then return nil end
+    if type(data.Selected)~='string' and type(data.AutoSave)~='boolean' and type(data.AutoLoad)~='boolean' and type(data.Profiles)~='table' then return nil end
+    local out={Version=2,Profiles={},Revision=0}
+    if type(data.Selected)=='string' then out.Selected=R.name(data.Selected) end
+    if type(data.AutoSave)=='boolean' then out.AutoSave=data.AutoSave end
+    if type(data.AutoLoad)=='boolean' then out.AutoLoad=data.AutoLoad end
+    if finite(data.Revision) and data.Revision>=0 and data.Revision<=9007199254740990 then out.Revision=math.floor(data.Revision) end
+    if type(data.Profiles)=='table' then
+        local seen={}
+        for _,v in ipairs(data.Profiles) do
+            if type(v)=='string' then local n=R.name(v);if not seen[n] then seen[n]=true;out.Profiles[#out.Profiles+1]=n end end
+        end
+    end
+    return out
+end
+function R.validate(value, default, definition)
+    definition=definition or {}
+    if type(definition.Options)=='table' then
+        if type(value)=='table' then value=value[1] end
+        for _,v in ipairs(definition.Options) do if scalar(v) and value==v then return v,true end end
+        return default,false
+    end
+    if type(default)=='boolean' then
+        if type(value)=='boolean' then return value,true end
+        if value=='true' then return true,true end
+        if value=='false' then return false,true end
+    elseif type(default)=='number' then
+        local n=tonumber(value)
+        if finite(n) then
+            local lo=tonumber(definition.Range and definition.Range[1] or definition.Min)
+            local hi=tonumber(definition.Range and definition.Range[2] or definition.Max)
+            local inc=tonumber(definition.Increment)
+            if finite(lo) then n=math.max(lo,n) end
+            if finite(hi) then n=math.min(hi,n) end
+            if finite(inc) and inc>0 then n=math.floor(n/inc+0.5)*inc end
+            if finite(lo) then n=math.max(lo,n) end
+            if finite(hi) then n=math.min(hi,n) end
+            return n,true
+        end
+    elseif type(default)=='string' and type(value)=='string' then
+        return value,true
+    elseif default==nil and scalar(value) then
+        return value,true
+    end
+    return default,false
+end
+-- Migrate only when both the old key and current key are unambiguous.
+function R.resolve(values, key, currentKeys, aliases)
+    if values[key]~=nil then return values[key],key end
+    local match=nil
+    for _,alias in ipairs(aliases or {}) do
+        if values[alias]~=nil then
+            if match and match~=alias then return nil end
+            match=alias
+        end
+    end
+    if match then return values[match],match end
+    local suffix=key:match('^[^.]+%.(.+)$')
+    if not suffix then return nil end
+    local count=0
+    for k in pairs(currentKeys) do
+        if k:match('^[^.]+%.(.+)$')==suffix then count=count+1 end
+    end
+    if count~=1 then return nil end
+    for k in pairs(values) do
+        if k:match('^[^.]+%.(.+)$')==suffix then
+            if match then return nil end
+            match=k
+        end
+    end
+    if match then return values[match],match end
+end
+function R.merge(oldValues,newValues)
+    local out=R.copy(oldValues)
+    for k,v in pairs(R.copy(newValues)) do out[k]=v end
+    return out
+end
+-- Read primary and flat independently. A newer verified revision wins; ties
+-- prefer primary, then flat. Backups only win if no valid primary exists.
+function R.read(read,decode,paths,validate)
+    local best,source,raw,bestRank
+    local damaged={}
+    for i,path in ipairs(paths) do
+        local ok,body=pcall(read,path)
+        if ok and type(body)=='string' then
+            local parsedOk,data=pcall(decode,body)
+            local valid=parsedOk and validate(data) or nil
+            if valid then
+                local rank=i<=2 and 1 or 0
+                if not best or rank>bestRank or (rank==bestRank and valid.Revision>best.Revision) then
+                    best,source,raw,bestRank=valid,path,body,rank
+                end
+            else damaged[#damaged+1]=path end
+        end
+    end
+    return best,source,raw,damaged
+end
+-- Never replace an existing target unless its original bytes are preserved.
+-- All writes are read back; a failed backup prevents the destructive write.
+function R.write(read,write,path,body,decode,validate,exists,preserveOriginal)
+    local decoded,newData=pcall(decode,body)
+    if not decoded or not validate(newData) then return false,'Invalid new payload' end
+    local function verified(target,text)
+        local ok,result=pcall(write,target,text)
+        if not ok or result==false then return false end
+        local readOK,actual=pcall(read,target)
+        return readOK and actual==text
+    end
+    local ok,old=pcall(read,path)
+    if not ok or type(old)~='string' then
+        if exists then
+            local checked,present=pcall(exists,path)
+            if not checked or present then return false,'Existing file could not be read safely' end
+        end
+    elseif old~=body then
+        local parsed,data=pcall(decode,old)
+        local good=parsed and validate(data)
+        local backup=path..(good and '.bak' or '.legacy')
+        local found,prior=pcall(read,backup)
+        if not good and found and type(prior)=='string' and prior~=old then
+            return false,'Original damaged file already preserved; explicit recovery needed'
+        end
+        if good and preserveOriginal then
+            local legacyOK,legacy=pcall(read,path..'.legacy')
+            if not legacyOK or type(legacy)~='string' then
+                if not verified(path..'.legacy',old) then return false,'Could not preserve legacy original' end
+            end
+        end
+        local keepBackup=false
+        if good and found and type(prior)=='string' then
+            local priorOK,priorData=pcall(decode,prior)
+            local previous=priorOK and validate(priorData)
+            keepBackup=previous and previous.Revision>good.Revision
+        end
+        if not keepBackup and prior~=old and not verified(backup,old) then return false,'Could not preserve original' end
+    end
+    if not verified(path,body) then return false,'Write verification failed' end
+    return true
+end
+return R
+end)()
 
 local function normalizeLayoutMode(value)
     local text = tostring(value or "Auto")
@@ -611,7 +794,7 @@ function PuckUI:CreateWindow(settings)
 
     if self.Window and self.Window.ScreenGui then
         pcall(function()
-            self.Window.ScreenGui:Destroy()
+            if self.Window.Destroy then self.Window:Destroy() else self.Window.ScreenGui:Destroy() end
         end)
     end
 
@@ -1353,6 +1536,9 @@ function PuckUI:CreateWindow(settings)
         AutoLoad = SharedConfigState.AutoLoadDefault == true,
         Controls = {},
         LoadedValues = {},
+        ControlDefs={}, ControlDefaults={}, ControlOrder={}, PendingRestores=0,
+        LastRegisteredAt=os.clock(), ApplyEpoch=0, ApplyErrors=0, Closing=false,
+        Revision=0, MetaRevision=0, AutoSaveBlocked=false,
         Applying = false,
         Ready = false,
         LastFingerprint = nil,
@@ -1371,6 +1557,7 @@ function PuckUI:CreateWindow(settings)
         or {Profiles = {}, Meta = nil}
     local memory = MemoryConfigStore[bucketKey]
     config.MemoryProfiles = memory.Profiles
+    config.Highlighted=config.Selected
 
     if configSettings.AutoSave ~= nil then
         config.AutoSave = configSettings.AutoSave == true
@@ -1384,7 +1571,7 @@ function PuckUI:CreateWindow(settings)
     local function configFilePath(profile)
         return config.Folder
             .. "/"
-            .. sanitizeFileComponent(profile, "default")
+            .. ConfigRecovery.name(profile, "default")
             .. ".json"
     end
 
@@ -1395,43 +1582,71 @@ function PuckUI:CreateWindow(settings)
         end
     end
 
-    function window:_SaveConfigMeta()
-        local profiles = {}
-        for name, present in pairs(config.KnownProfiles) do
-            if present then table.insert(profiles, name) end
-        end
-        table.sort(profiles)
-        local data = {
-            Version = 2, Selected = config.Selected,
-            AutoSave = config.AutoSave, AutoLoad = config.AutoLoad,
-            Profiles = profiles,
-        }
-        memory.Meta = data
-        if not config.Persistent then return true end
-        ensureFolderPath(config.Folder)
-        local encoded = jsonEncode(data)
-        if not encoded then return false end
-        return pcall(FileAPI.Write, config.MetaPath, encoded)
+    local function paths(path)
+        return {path,flatConfigPath(path),path..".bak",flatConfigPath(path)..".bak"}
     end
-
+    local function validateProfile(data)
+        return ConfigRecovery.profile(data,config.Id,configSettings.LegacyConfigIds)
+    end
+    local function readDisk(path,validator)
+        if config.Persistent then return ConfigRecovery.read(rawRead,jsonDecode,paths(path),validator) end
+    end
+    local function writeDisk(path,encoded,validator)
+        ensureFolderPath(config.Folder)
+        local reason
+        for _,target in ipairs({path,flatConfigPath(path)}) do
+            local ok,why=ConfigRecovery.write(rawRead,rawWrite,target,encoded,jsonDecode,validator,rawIsFile,true)
+            if ok then return true end
+            reason=why
+        end
+        return false,reason
+    end
+    local function anyCopy(path)
+        if not config.Persistent then return false end
+        for _,target in ipairs(paths(path)) do
+            local ok,body=pcall(rawRead,target)
+            if ok and type(body)=="string" then return true end
+            if rawIsFile then local checked,present=pcall(rawIsFile,target);if checked and present then return true end end
+        end
+        return false
+    end
+    local function readProfile(name)
+        local disk,source=readDisk(configFilePath(name),validateProfile)
+        local cached=validateProfile(config.MemoryProfiles[name])
+        if cached and (not disk or cached.Revision>disk.Revision) then return cached,"session" end
+        return disk,source and (source:sub(-4)==".bak" and "backup" or "disk")
+    end
+    local function cleanName(name)
+        if type(name)~="string" then return nil end
+        local clean=ConfigRecovery.name(name,"")
+        return clean~="" and clean or nil
+    end
+    function window:_SaveConfigMeta()
+        if not config.Enabled then return false end
+        local profiles={}
+        for name,present in pairs(config.KnownProfiles) do if present then table.insert(profiles,name) end end
+        table.sort(profiles)
+        local old=readDisk(config.MetaPath,ConfigRecovery.meta)
+        local cached=ConfigRecovery.meta(memory.Meta)
+        config.MetaRevision=math.max(config.MetaRevision,old and old.Revision or 0,cached and cached.Revision or 0)+1
+        local data={Version=2,Selected=config.Selected,AutoSave=config.AutoSave,AutoLoad=config.AutoLoad,Profiles=profiles,Revision=config.MetaRevision}
+        memory.Meta=data
+        if not config.Persistent then return true end
+        local encoded=jsonEncode(data)
+        if not encoded then return false end
+        return writeDisk(config.MetaPath,encoded,ConfigRecovery.meta)
+    end
     local function loadConfigMeta()
-        local data = memory.Meta
-        if config.Persistent and FileAPI.IsFile(config.MetaPath) then
-            local ok, content = pcall(FileAPI.Read, config.MetaPath)
-            local decoded = ok and jsonDecode(content)
-            if type(decoded) == "table" then data = decoded end
-        end
-        if type(data) ~= "table" then return end
-        if data.Selected ~= nil then
-            config.Selected = sanitizeFileComponent(data.Selected, "default")
-        end
-        if data.AutoSave ~= nil then config.AutoSave = data.AutoSave == true end
-        if data.AutoLoad ~= nil then config.AutoLoad = data.AutoLoad == true end
-        if type(data.Profiles) == "table" then
-            for _, name in ipairs(data.Profiles) do
-                config.KnownProfiles[sanitizeFileComponent(name, "default")] = true
-            end
-        end
+        local data=readDisk(config.MetaPath,ConfigRecovery.meta)
+        local cached=ConfigRecovery.meta(memory.Meta)
+        if cached and (not data or cached.Revision>data.Revision) then data=cached end
+        if not data then return end
+        config.MetaRevision=data.Revision
+        if data.Selected then config.Selected=data.Selected end
+        config.Highlighted=config.Selected
+        if type(data.AutoSave)=="boolean" then config.AutoSave=data.AutoSave end
+        if type(data.AutoLoad)=="boolean" then config.AutoLoad=data.AutoLoad end
+        for _,name in ipairs(data.Profiles) do config.KnownProfiles[name]=true end
     end
 
     function window:_SnapshotConfigValues()
@@ -1458,158 +1673,130 @@ function PuckUI:CreateWindow(settings)
     end
 
     function window:_ConfigFingerprint()
-        return jsonEncode(self:_SnapshotConfigValues()) or ""
+        local snapshot=self:_SnapshotConfigValues()
+        local keys={}
+        for key in pairs(snapshot) do table.insert(keys,key) end
+        table.sort(keys)
+        local ordered={}
+        for _,key in ipairs(keys) do table.insert(ordered,{key,snapshot[key]}) end
+        return jsonEncode(ordered) or ""
     end
-
-    function window:_WriteConfig(profile, showNotification)
-        if not config.Enabled then return false end
-        local cleanProfile = sanitizeFileComponent(profile or config.Selected, "default")
-        config.Selected = cleanProfile
-        local payload = {
-            Version = 2, PuckUIVersion = PuckUI.Version,
-            ConfigId = config.Id, Profile = cleanProfile,
-            Values = self:_SnapshotConfigValues(),
-        }
-        -- Session profiles work without filesystem APIs. Never label them as
-        -- permanently saved when the executor has no usable file storage.
-        config.MemoryProfiles[cleanProfile] = payload
-        config.KnownProfiles[cleanProfile] = true
-        local diskSaved = false
+    function window:_WriteConfig(profile,showNotification,explicit)
+        if not config.Enabled or config.Closing or not config.Ready or config.Applying or config.PendingRestores>0 then return false end
+        explicit=explicit==true or showNotification==true
+        if config.AutoSaveBlocked and not explicit then return false end
+        local name=cleanName(profile or config.Selected)
+        if not name then setConfigStatus("Invalid or reserved profile name");return false end
+        local previous=readProfile(name)
+        local old=previous and previous.Values or {}
+        if name==config.Selected then old=ConfigRecovery.merge(old,config.LoadedValues) end
+        local revision=math.max(config.Revision,previous and previous.Revision or 0)+1
+        local payload={Version=2,PuckUIVersion=PuckUI.Version,ConfigId=config.Id,Profile=name,
+            Revision=revision,Values=ConfigRecovery.merge(old,self:_SnapshotConfigValues())}
+        local encoded=jsonEncode(payload)
+        if not encoded then setConfigStatus("Save failed • invalid config data");return false end
+        config.MemoryProfiles[name]=payload
+        config.KnownProfiles[name]=true
+        local diskSaved=false
         if config.Persistent then
-            ensureFolderPath(config.Folder)
-            local path = configFilePath(cleanProfile)
-            local encoded = jsonEncode(payload)
-            if not encoded then
-                setConfigStatus("Save failed • invalid config data")
-                return false
-            end
-            if FileAPI.IsFile(path) then
-                local oldOK, oldText = pcall(FileAPI.Read, path)
-                local oldData = oldOK and jsonDecode(oldText)
-                if type(oldData) == "table" and type(oldData.Values) == "table"
-                    and oldText ~= encoded then
-                    pcall(FileAPI.Write, path .. ".bak", oldText)
-                end
-            end
-            local success, reason = pcall(FileAPI.Write, path, encoded)
-            diskSaved = success
-            config.LastWriteError = success and nil or tostring(reason)
+            local ok,reason=writeDisk(configFilePath(name),encoded,validateProfile)
+            diskSaved=ok
+            config.LastWriteError=ok and nil or tostring(reason)
         end
-        if diskSaved or not config.Persistent then self:_SaveConfigMeta() end
         if diskSaved or not config.Persistent then
-            config.LastFingerprint = self:_ConfigFingerprint()
-            config.LastFailedSaveAt = nil
-        else
-            config.LastFailedSaveAt = os.clock()
-        end
-        local status = diskSaved and "Saved to disk" or "Session only"
-        setConfigStatus(status .. " • " .. cleanProfile)
-        if showNotification then
-            PuckUI:Notify({
-                Title = "Configs",
-                Content = diskSaved and ("Saved permanently: " .. cleanProfile)
-                    or ("Saved for this session only: " .. cleanProfile),
-                Duration = 3,
-            })
-        end
+            config.Selected=name;config.Highlighted=name;config.Revision=revision
+            config.LoadedValues=payload.Values
+            config.AutoSaveBlocked=false
+            config.LastFingerprint=self:_ConfigFingerprint()
+            config.LastFailedSaveAt=nil
+            self:_SaveConfigMeta()
+        else config.LastFailedSaveAt=os.clock() end
+        setConfigStatus((diskSaved and "Saved to disk" or "Session only").." • "..name)
+        if showNotification then PuckUI:Notify({Title="Configs",Content=diskSaved and ("Saved permanently: "..name) or ("Saved for this session only: "..name),Duration=3}) end
         return diskSaved or not config.Persistent
     end
-
-    function window:_ApplyConfigValues(values)
-        if type(values) ~= "table" then
-            return false
+    local function restoreControl(key,value)
+        local control=config.Controls[key]
+        if not control or not control.Set then return true end
+        local default=config.ControlDefaults[key]
+        local valid,normalized=pcall(ConfigRecovery.validate,value,default,config.ControlDefs[key])
+        if not valid then normalized=default end
+        if normalized==nil then return true end
+        local before=default
+        if control.Get then local ok,v=pcall(control.Get,control);if ok then before=v end end
+        local setter=control._SetConfig or control.Set
+        local ok,err=pcall(setter,control,normalized)
+        if not ok then
+            config.ApplyErrors+=1;config.LastApplyError=tostring(err);config.AutoSaveBlocked=true
+            if before~=nil then pcall(setter,control,before) end
         end
-
-        config.Applying = true
-
-        for key, value in pairs(values) do
-            local control = config.Controls[key]
-            if control and control.Set then
-                pcall(function()
-                    control:Set(value)
-                end)
-            else
-                -- Keep the value around in case this control is created later.
-                config.LoadedValues[key] = value
-            end
-        end
-
-        config.Applying = false
-        config.LastFingerprint = self:_ConfigFingerprint()
-        return true
+        return ok
     end
-
-    function window:_ReadConfig(profile, showNotification)
-        if not config.Enabled then return false end
-        local cleanProfile = sanitizeFileComponent(profile or config.Selected, "default")
-        local path = configFilePath(cleanProfile)
-        local data, source
-        if config.Persistent then
-            for _, candidate in ipairs({path, path .. ".bak"}) do
-                if FileAPI.IsFile(candidate) then
-                    local ok, contents = pcall(FileAPI.Read, candidate)
-                    local parsed = ok and jsonDecode(contents)
-                    if type(parsed) == "table" and type(parsed.Values) == "table" then
-                        data, source = parsed, candidate == path and "disk" or "backup"
-                        break
-                    end
-                end
+    local function resolveValue(key)
+        local value=config.LoadedValues[key]
+        if value~=nil then return value end
+        local def=config.ControlDefs[key] or {}
+        if type(def.ConfigAliases)=="table" then
+            local matched,count=nil,0
+            for _,alias in ipairs(def.ConfigAliases) do
+                if config.LoadedValues[alias]~=nil then matched=config.LoadedValues[alias];count+=1 end
             end
+            if count==1 then return matched end
         end
-        if not data then
-            local saved = config.MemoryProfiles[cleanProfile]
-            if type(saved) == "table" and type(saved.Values) == "table" then
-                data, source = saved, "session"
-            end
+    end
+    function window:_ApplyConfigValues(values)
+        if type(values)~="table" or config.Closing or config.PendingRestores>0 then return false end
+        config.ApplyEpoch+=1;config.Applying=true;config.ApplyErrors=0
+        config.LoadedValues=ConfigRecovery.copy(values)
+        for _,key in ipairs(config.ControlOrder) do
+            if config.Closing then break end
+            restoreControl(key,resolveValue(key))
         end
-        if not data then
-            setConfigStatus("Not found or unreadable • " .. cleanProfile)
-            if showNotification then
-                PuckUI:Notify({
-                    Title = "Configs",
-                    Content = "No readable profile: " .. cleanProfile, Duration = 3,
-                })
-            end
+        config.Applying=false
+        config.LastFingerprint=self:_ConfigFingerprint()
+        return config.ApplyErrors==0 and not config.Closing
+    end
+    function window:_ReadConfig(profile,showNotification)
+        if not config.Enabled or config.Closing or config.Applying or config.PendingRestores>0 then return false end
+        local name=cleanName(profile or config.Selected)
+        if not name then setConfigStatus("Invalid or reserved profile name");return false end
+        local data,source=readProfile(name)
+        if not data then setConfigStatus("Not found or unreadable • "..name);return false end
+        config.AutoSaveBlocked=false
+        if not self:_ApplyConfigValues(data.Values) then
+            config.AutoSaveBlocked=true
+            setConfigStatus("Profile partially applied • automatic saving paused")
             return false
         end
-        config.Selected = cleanProfile
-        config.LoadedValues = data.Values
-        self:_ApplyConfigValues(data.Values)
+        config.Selected=name;config.Highlighted=name;config.Revision=data.Revision
         self:_SaveConfigMeta()
-        setConfigStatus("Loaded (" .. source .. ") • " .. cleanProfile)
-        if showNotification then
-            PuckUI:Notify({
-                Title = "Configs",
-                Content = "Loaded " .. cleanProfile .. " (" .. source .. ")", Duration = 3,
-            })
-        end
+        setConfigStatus("Loaded ("..tostring(source)..") • "..name)
+        if showNotification then PuckUI:Notify({Title="Configs",Content="Loaded "..name.." ("..tostring(source)..")",Duration=3}) end
         return true
     end
 
     function window:_DeleteConfig(profile)
-        local cleanProfile = sanitizeFileComponent(profile or config.Selected, "default")
-        local path = configFilePath(cleanProfile)
-        if config.Persistent and FileAPI.IsFile(path) then
-            if not FileAPI.DeleteFile then
-                setConfigStatus("Delete unavailable • executor lacks delfile")
-                return false
+        local name=cleanName(profile or config.Selected)
+        if not name then return false end
+        local path=configFilePath(name)
+        if not config.MemoryProfiles[name] and not anyCopy(path) then setConfigStatus("Not found • "..name);return false end
+        if config.Persistent then
+            for _,target in ipairs({path..".bak",path}) do
+                if FileAPI.IsFile(target) then
+                    if not FileAPI.DeleteFile or not pcall(FileAPI.DeleteFile,target) then
+                        setConfigStatus("Delete incomplete • "..name);return false
+                    end
+                end
             end
-            if not pcall(FileAPI.DeleteFile, path) then
-                setConfigStatus("Delete failed • " .. cleanProfile)
-                return false
-            end
-            if FileAPI.IsFile(path .. ".bak") then
-                pcall(FileAPI.DeleteFile, path .. ".bak")
-            end
-        elseif not config.MemoryProfiles[cleanProfile] then
-            setConfigStatus("Not found • " .. cleanProfile)
-            return false
+            if anyCopy(path) then setConfigStatus("Delete incomplete • "..name);return false end
         end
-        config.MemoryProfiles[cleanProfile] = nil
-        config.KnownProfiles[cleanProfile] = nil
-        if config.Selected == cleanProfile then config.Selected = "default" end
-        self:_SaveConfigMeta()
-        setConfigStatus("Deleted • " .. cleanProfile)
+        config.MemoryProfiles[name]=nil;config.KnownProfiles[name]=nil
+        if config.Selected==name then
+            config.Selected="default";config.LoadedValues={};config.AutoSaveBlocked=true
+            config.LastFingerprint=self:_ConfigFingerprint()
+        end
+        config.Highlighted=config.Selected
+        self:_SaveConfigMeta();setConfigStatus("Deleted • "..name)
         return true
     end
 
@@ -1647,69 +1834,41 @@ function PuckUI:CreateWindow(settings)
         return found
     end
 
-    function window:_RegisterConfigControl(tab, data, control)
-        if not config.Enabled
-            or not control
-            or type(data) ~= "table"
-            or data.NoConfig == true then
-            return
+    function window:_RegisterConfigControl(tab,data,control)
+        if not config.Enabled or config.Closing or not control or type(data)~="table" or data.NoConfig==true then return end
+        local base=data.ConfigKey or data.Flag or data.Name or data.Text
+        if base==nil then return end
+        local key=tostring(tab.Name).."."..tostring(base)
+        if config.Controls[key] and config.Controls[key]~=control then
+            local suffix,original=2,key
+            while config.Controls[key] do key=original.."#"..tostring(suffix);suffix+=1 end
         end
-
-        local baseName = data.ConfigKey or data.Flag or data.Name or data.Text
-        if baseName == nil then
-            return
-        end
-
-        local key = tostring(tab.Name) .. "." .. tostring(baseName)
-        if config.Controls[key] and config.Controls[key] ~= control then
-            local suffix = 2
-            local original = key
-            while config.Controls[key] do
-                key = original .. "#" .. tostring(suffix)
-                suffix += 1
-            end
-        end
-
-        config.Controls[key] = control
-
-        local loaded = config.LoadedValues[key]
-        if loaded ~= nil and control.Set then
+        if not config.Controls[key] then table.insert(config.ControlOrder,key) end
+        config.Controls[key]=control;config.ControlDefs[key]=data
+        if control.Get then local ok,v=pcall(control.Get,control);if ok then config.ControlDefaults[key]=v end end
+        config.LastRegisteredAt=os.clock();config.Ready=false
+        local loaded=resolveValue(key)
+        if loaded~=nil and control.Set then
+            local epoch=config.ApplyEpoch
+            config.PendingRestores+=1
             task.defer(function()
-                if not control.Set then
-                    return
+                if not config.Closing and epoch==config.ApplyEpoch then
+                    local ok,err=pcall(restoreControl,key,loaded)
+                    if not ok then config.ApplyErrors+=1;config.LastApplyError=tostring(err);config.AutoSaveBlocked=true end
                 end
-
-                config.Applying = true
-                pcall(function()
-                    control:Set(loaded)
-                end)
-                config.Applying = false
+                config.PendingRestores=math.max(0,config.PendingRestores-1)
             end)
         end
     end
-
     if config.Enabled then
         if config.Persistent then ensureFolderPath(config.Folder) end
         loadConfigMeta()
-        if config.AutoLoad then
-            local path = configFilePath(config.Selected)
-            local loaded
-            if config.Persistent then
-                for _, candidate in ipairs({path, path .. ".bak"}) do
-                    if FileAPI.IsFile(candidate) then
-                        local ok, contents = pcall(FileAPI.Read, candidate)
-                        local parsed = ok and jsonDecode(contents)
-                        if type(parsed) == "table" and type(parsed.Values) == "table" then
-                            loaded = parsed
-                            break
-                        end
-                    end
-                end
-            end
-            if not loaded then loaded = config.MemoryProfiles[config.Selected] end
-            if type(loaded) == "table" and type(loaded.Values) == "table" then
-                config.LoadedValues = loaded.Values
-            end
+        local loaded,source=readProfile(config.Selected)
+        config.ProfileExisted=loaded~=nil or anyCopy(configFilePath(config.Selected))
+        if config.AutoLoad and loaded then
+            config.LoadedValues=loaded.Values;config.Revision=loaded.Revision;config.LoadSource=source
+        elseif config.ProfileExisted then
+            config.AutoSaveBlocked=true
         end
     end
 
@@ -2035,9 +2194,13 @@ function PuckUI:CreateWindow(settings)
 
     function window:Destroy()
         -- Avoid dropping changes when unloading between two auto-save checks.
-        if config.Enabled and config.AutoSave and config.Ready then
-            pcall(function() self:_WriteConfig(config.Selected, false) end)
+        if config.Closing then return end
+        if config.Enabled and config.AutoSave and config.Ready and not config.AutoSaveBlocked
+            and not config.Applying and config.PendingRestores==0
+            and self:_ConfigFingerprint()~=config.LastFingerprint then
+            pcall(function() self:_WriteConfig(config.Selected,false) end)
         end
+        config.Closing=true;config.ApplyEpoch+=1
         self:ClosePopup()
         SharedUIState.Windows[self] = nil
 
@@ -2692,7 +2855,7 @@ function PuckUI:CreateWindow(settings)
             local object = {}
             local toggleGeneration = 0
 
-            local function apply(value, invokeCallback)
+            local function apply(value, invokeCallback, restoring)
                 state = value == true
                 toggleGeneration += 1
                 local generation = toggleGeneration
@@ -2729,13 +2892,15 @@ function PuckUI:CreateWindow(settings)
                 end
 
                 if invokeCallback then
-                    safeCallback(data.Callback, state)
+                    if restoring and type(data.Callback)=="function" then data.Callback(state)
+                    else safeCallback(data.Callback, state) end
                 end
             end
 
             function object:Set(value)
                 apply(value, true)
             end
+            function object:_SetConfig(value) apply(value,true,true) end
 
             function object:Get()
                 return state
@@ -2802,7 +2967,7 @@ function PuckUI:CreateWindow(settings)
             local popupTargetPosition = nil
             local popupTargetHeight = 0
 
-            local function apply(value, invokeCallback)
+            local function apply(value, invokeCallback, restoring)
                 if value == nil then
                     return
                 end
@@ -2815,7 +2980,8 @@ function PuckUI:CreateWindow(settings)
                 end
 
                 if invokeCallback then
-                    safeCallback(data.Callback, {current})
+                    if restoring and type(data.Callback)=="function" then data.Callback({current})
+                    else safeCallback(data.Callback, {current}) end
                 end
             end
 
@@ -3004,6 +3170,7 @@ function PuckUI:CreateWindow(settings)
             function object:Set(value)
                 apply(normalizeDropdownValue(value), true)
             end
+            function object:_SetConfig(value) apply(normalizeDropdownValue(value),true,true) end
 
             function object:Get()
                 return current
@@ -3013,6 +3180,7 @@ function PuckUI:CreateWindow(settings)
                 closePopup()
 
                 options = {}
+                data.Options=newOptions or {}
                 for _, option in ipairs(newOptions or {}) do
                     table.insert(options, option)
                 end
@@ -3079,7 +3247,7 @@ function PuckUI:CreateWindow(settings)
             local flag = data.Flag
             local object = {}
 
-            local function apply(nextValue, invokeCallback)
+            local function apply(nextValue, invokeCallback, restoring)
                 nextValue = tonumber(nextValue)
                 if not nextValue then
                     return
@@ -3119,7 +3287,8 @@ function PuckUI:CreateWindow(settings)
                 end
 
                 if invokeCallback then
-                    safeCallback(data.Callback, value)
+                    if restoring and type(data.Callback)=="function" then data.Callback(value)
+                    else safeCallback(data.Callback, value) end
                 end
             end
 
@@ -3159,6 +3328,7 @@ function PuckUI:CreateWindow(settings)
             function object:Set(nextValue)
                 apply(nextValue, true)
             end
+            function object:_SetConfig(value) apply(value,true,true) end
 
             function object:Get()
                 return value
@@ -3208,7 +3378,7 @@ function PuckUI:CreateWindow(settings)
             local flag = data.Flag
             local object = {}
 
-            local function apply(value, invokeCallback)
+            local function apply(value, invokeCallback, restoring)
                 current = tostring(value or "")
                 box.Text = current
 
@@ -3217,7 +3387,8 @@ function PuckUI:CreateWindow(settings)
                 end
 
                 if invokeCallback then
-                    safeCallback(data.Callback, current)
+                    if restoring and type(data.Callback)=="function" then data.Callback(current)
+                    else safeCallback(data.Callback, current) end
                 end
             end
 
@@ -3238,6 +3409,7 @@ function PuckUI:CreateWindow(settings)
             function object:Set(value)
                 apply(value, true)
             end
+            function object:_SetConfig(value) apply(value,true,true) end
 
             function object:Get()
                 return current
@@ -3472,13 +3644,12 @@ function PuckUI:CreateWindow(settings)
             NoConfig = true,
             Callback = function(option)
                 local value = normalizeDropdownValue(option)
-                if value ~= nil then
-                    config.Selected = sanitizeFileComponent(value, "default")
-                    if config.ProfileInput and config.ProfileInput.Set then
-                        config.ProfileInput:Set(config.Selected)
-                    end
-                    self:_SaveConfigMeta()
-                    setConfigStatus("Selected • " .. config.Selected)
+                if value~=nil then
+                    local name=cleanName(value)
+                    if not name then return end
+                    config.Highlighted=name
+                    if config.ProfileInput and config.ProfileInput.Set then config.ProfileInput:Set(name) end
+                    setConfigStatus("Highlighted • "..name.." | Active • "..config.Selected)
                 end
             end,
         })
@@ -3489,16 +3660,15 @@ function PuckUI:CreateWindow(settings)
             PlaceholderText = "default",
             NoConfig = true,
             Callback = function(value)
-                config.PendingProfile = sanitizeFileComponent(value, config.Selected)
+                config.PendingProfile = value
             end,
         })
 
         tab:CreateButton({
             Name = "Save / Create Profile",
             Callback = function()
-                local profile = config.PendingProfile or config.Selected
-                config.Selected = sanitizeFileComponent(profile, "default")
-                self:_WriteConfig(config.Selected, true)
+                local profile=(config.ProfileInput and config.ProfileInput:Get()) or config.Highlighted or config.Selected
+                if not self:_WriteConfig(profile,true,true) then return end
 
                 if config.ProfilesDropdown and config.ProfilesDropdown.Refresh then
                     config.ProfilesDropdown:Refresh(self:_ListConfigProfiles())
@@ -3510,7 +3680,7 @@ function PuckUI:CreateWindow(settings)
         tab:CreateButton({
             Name = "Load Selected Profile",
             Callback = function()
-                self:_ReadConfig(config.Selected, true)
+                self:_ReadConfig(config.Highlighted or config.Selected,true)
             end,
         })
 
@@ -3528,7 +3698,7 @@ function PuckUI:CreateWindow(settings)
         tab:CreateButton({
             Name = "Delete Selected Profile",
             Callback = function()
-                local deleted = config.Selected
+                local deleted = config.Highlighted or config.Selected
                 if self:_DeleteConfig(deleted) then
                     if config.ProfilesDropdown and config.ProfilesDropdown.Refresh then
                         config.ProfilesDropdown:Refresh(self:_ListConfigProfiles())
@@ -3586,10 +3756,11 @@ function PuckUI:CreateWindow(settings)
                     setConfigStatus("Wrong game config • " .. tostring(parsed.ConfigId))
                     return
                 end
-                local proposed = sanitizeFileComponent(parsed.Profile or config.Selected, "default")
-                config.Selected = proposed
-                self:_ApplyConfigValues(parsed.Values)
-                self:_WriteConfig(proposed, false)
+                local converted=validateProfile(parsed)
+                local proposed=cleanName(parsed.Profile or config.Selected)
+                if not converted or not proposed then setConfigStatus("Invalid or incompatible profile");return end
+                if not self:_ApplyConfigValues(converted.Values) then setConfigStatus("Import failed • automatic saving paused");return end
+                if not self:_WriteConfig(proposed,false,true) then setConfigStatus("Imported into session • save not verified");return end
                 if config.ProfilesDropdown and config.ProfilesDropdown.Refresh then
                     config.ProfilesDropdown:Refresh(self:_ListConfigProfiles())
                     config.ProfilesDropdown:Set(proposed)
@@ -3608,7 +3779,7 @@ function PuckUI:CreateWindow(settings)
             Callback = function(value)
                 config.AutoSave = value == true
                 self:_SaveConfigMeta()
-                if config.AutoSave then
+                if config.AutoSave and not config.AutoSaveBlocked then
                     self:_WriteConfig(config.Selected, false)
                 end
                 setConfigStatus(
@@ -3900,36 +4071,28 @@ function PuckUI:CreateWindow(settings)
 
     window:ApplyResponsiveLayout()
 
-    -- Config autosave watches control values instead of requiring every game
-    -- script to manually call Save after each callback.
+    -- Do not save while registered controls or their restoration callbacks are incomplete.
     task.spawn(function()
-        task.wait(1.0)
-
+        task.wait(1)
         if not config.Enabled then return end
-
-        config.Ready = true
-        config.LastFingerprint = window:_ConfigFingerprint()
-
-        -- If Auto Save is enabled and the selected profile does not exist yet,
-        -- create it from the script's current defaults/loaded state.
-        local present = config.MemoryProfiles[config.Selected] ~= nil
-            or (config.Persistent and FileAPI.IsFile(configFilePath(config.Selected)))
-        if config.AutoSave and not present then
-            window:_WriteConfig(config.Selected, false)
-        end
-
-        while window.ScreenGui and window.ScreenGui.Parent do
-            if config.AutoSave and not config.Applying then
-                local fingerprint = window:_ConfigFingerprint()
-
-                if fingerprint ~= ""
-                    and fingerprint ~= config.LastFingerprint
-                    and (not config.LastFailedSaveAt
-                        or os.clock() - config.LastFailedSaveAt >= 15) then
-                    window:_WriteConfig(config.Selected, false)
+        while not config.Closing and window.ScreenGui and window.ScreenGui.Parent do
+            if not config.Ready and not config.Applying and config.PendingRestores==0
+                and os.clock()-config.LastRegisteredAt>=0.5 then
+                config.Ready=true
+                config.LastFingerprint=window:_ConfigFingerprint()
+                if config.AutoSave and not config.AutoSaveBlocked and not config.ProfileExisted
+                    and not readProfile(config.Selected) and not anyCopy(configFilePath(config.Selected)) then
+                    if window:_WriteConfig(config.Selected,false) then config.ProfileExisted=true end
+                end
+                if config.AutoSaveBlocked then setConfigStatus("Saved profile protected • load or save explicitly") end
+            end
+            if config.Ready and config.AutoSave and not config.AutoSaveBlocked and not config.Applying and config.PendingRestores==0 then
+                local fingerprint=window:_ConfigFingerprint()
+                if fingerprint~="" and fingerprint~=config.LastFingerprint
+                    and (not config.LastFailedSaveAt or os.clock()-config.LastFailedSaveAt>=15) then
+                    window:_WriteConfig(config.Selected,false)
                 end
             end
-
             task.wait(0.5)
         end
     end)
