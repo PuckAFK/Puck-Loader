@@ -1689,7 +1689,7 @@ function PuckUI:CreateWindow(settings)
         if not name then setConfigStatus("Invalid or reserved profile name");return false end
         local previous=readProfile(name)
         local old=previous and previous.Values or {}
-        if name==config.Selected then old=ConfigRecovery.merge(old,config.LoadedValues) end
+        if name==config.Selected or explicit then old=ConfigRecovery.merge(old,config.LoadedValues) end
         local revision=math.max(config.Revision,previous and previous.Revision or 0)+1
         local payload={Version=2,PuckUIVersion=PuckUI.Version,ConfigId=config.Id,Profile=name,
             Revision=revision,Values=ConfigRecovery.merge(old,self:_SnapshotConfigValues())}
@@ -1805,8 +1805,8 @@ function PuckUI:CreateWindow(settings)
         local seen = {}
 
         local function add(name)
-            local clean = sanitizeFileComponent(name, "default")
-            if not seen[clean] then
+            local clean = cleanName(name)
+            if clean and not seen[clean] then
                 seen[clean] = true
                 table.insert(found, clean)
             end
@@ -1851,12 +1851,14 @@ function PuckUI:CreateWindow(settings)
         if loaded~=nil and control.Set then
             local epoch=config.ApplyEpoch
             config.PendingRestores+=1
+            config.Applying=true
             task.defer(function()
                 if not config.Closing and epoch==config.ApplyEpoch then
                     local ok,err=pcall(restoreControl,key,loaded)
                     if not ok then config.ApplyErrors+=1;config.LastApplyError=tostring(err);config.AutoSaveBlocked=true end
                 end
                 config.PendingRestores=math.max(0,config.PendingRestores-1)
+                if config.PendingRestores==0 then config.Applying=false end
             end)
         end
     end
@@ -3760,7 +3762,7 @@ function PuckUI:CreateWindow(settings)
                 local proposed=cleanName(parsed.Profile or config.Selected)
                 if not converted or not proposed then setConfigStatus("Invalid or incompatible profile");return end
                 if not self:_ApplyConfigValues(converted.Values) then setConfigStatus("Import failed • automatic saving paused");return end
-                if not self:_WriteConfig(proposed,false,true) then setConfigStatus("Imported into session • save not verified");return end
+                if not self:_WriteConfig(proposed,false,true) then config.AutoSaveBlocked=true;setConfigStatus("Imported into session • save not verified");return end
                 if config.ProfilesDropdown and config.ProfilesDropdown.Refresh then
                     config.ProfilesDropdown:Refresh(self:_ListConfigProfiles())
                     config.ProfilesDropdown:Set(proposed)
@@ -3805,6 +3807,18 @@ function PuckUI:CreateWindow(settings)
             end,
         })
 
+        tab:CreateButton({
+            Name="Restore Recommended Defaults",
+            Callback=function()
+                if not config.Ready or config.Applying or config.PendingRestores>0 then return end
+                if self:_ApplyConfigValues({}) then
+                    config.AutoSaveBlocked=true
+                    setConfigStatus("Defaults restored • save explicitly to replace profile")
+                else
+                    setConfigStatus("Defaults partially restored • automatic saving paused")
+                end
+            end,
+        })
         tab:CreateLabel("Auto Load restores the selected profile next run.")
         tab:CreateLabel("Auto Save writes changes after you adjust any saved control.")
 
